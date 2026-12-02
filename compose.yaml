@@ -1,0 +1,232 @@
+services:
+
+  # ==============================
+  # MySQL Database
+  # ==============================
+  db01:
+    image: vprofile-db:1.0.0
+    container_name: vprofile-db01
+    restart: unless-stopped
+
+    environment:
+      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:?Required}
+      - MYSQL_DATABASE=accounts
+      - MYSQL_USER=admin
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:?Required}
+
+    volumes:
+      - db-data:/var/lib/mysql
+
+    networks:
+      - backend-net
+
+    healthcheck:
+      test: ["CMD-SHELL", "mysql -h 127.0.0.1 -uadmin -p\"$$MYSQL_PASSWORD\" accounts -e 'SELECT 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ==============================
+  # Memcached
+  # ==============================
+  mc01:
+    image: memcached:1.6-alpine
+    container_name: vprofile-mc01
+    restart: unless-stopped
+
+    networks:
+      - backend-net
+
+    healthcheck:
+      test: ["CMD-SHELL", "printf 'version\\r\\n' | nc -w 2 127.0.0.1 11211 | grep -q '^VERSION'"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  # ==============================
+  # RabbitMQ
+  # ==============================
+  rmq01:
+    image: rabbitmq:4-management
+    container_name: vprofile-rmq01
+    hostname: rmq01
+    restart: unless-stopped
+
+    environment:
+      - RABBITMQ_DEFAULT_USER=test
+      - RABBITMQ_DEFAULT_PASS=${RABBITMQ_PASSWORD:?Required}
+
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+
+    networks:
+      - backend-net
+
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  # ==============================
+  # Tomcat Application
+  # ==============================
+  app01:
+    image: vprofile-app:1.0.0
+    container_name: vprofile-app01
+    restart: unless-stopped
+
+    depends_on:
+      db01:
+        condition: service_healthy
+      mc01:
+        condition: service_healthy
+      rmq01:
+        condition: service_healthy
+
+    networks:
+      - frontend-net
+      - backend-net
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsSL", "--max-time", "5", "-o", "/dev/null", "http://127.0.0.1:8080/"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  # ==============================
+  # Nginx Reverse Proxy
+  # ==============================
+  web01:
+    image: vprofile-web:1.0.0
+    container_name: vprofile-web01
+    restart: unless-stopped
+
+    ports:
+      - "80:80"
+
+    depends_on:
+      app01:
+        condition: service_healthy
+
+    networks:
+      - frontend-net
+
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+  # ==============================
+  # Prometheus
+  # ==============================
+  prometheus:
+    image: prom/prometheus:v3.13.5
+    container_name: vprofile-prometheus
+    restart: unless-stopped
+
+    ports:
+      - "127.0.0.1:9091:9090"
+
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    volumes:
+      - ./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro,Z
+      - prometheus-data:/prometheus
+
+    networks:
+      - monitoring-net
+
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9090/-/ready || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  # ==============================
+  # Node Exporter
+  # ==============================
+  node-exporter:
+    image: prom/node-exporter:latest
+    container_name: vprofile-node-exporter
+    restart: unless-stopped
+
+    network_mode: host
+    pid: host
+
+    command:
+      - "--path.rootfs=/host"
+      - "--web.listen-address=172.17.0.1:9100"
+
+    volumes:
+      - /:/host:ro,rslave
+
+  # ==============================
+  # cAdvisor
+  # ==============================
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:latest
+    container_name: vprofile-cadvisor
+    restart: unless-stopped
+
+    privileged: true
+    cgroup: host
+
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+      - /dev/disk:/dev/disk:ro
+
+    devices:
+      - /dev/kmsg:/dev/kmsg
+
+    networks:
+      - monitoring-net
+
+  # ==============================
+  # Grafana
+  # ==============================
+  grafana:
+    image: grafana/grafana:latest
+    container_name: vprofile-grafana
+    restart: unless-stopped
+
+    ports:
+      - "127.0.0.1:3000:3000"
+
+    volumes:
+      - grafana-data:/var/lib/grafana
+
+    networks:
+      - monitoring-net
+
+# ==============================
+# Persistent Volumes
+# ==============================
+volumes:
+  db-data:
+  rabbitmq-data:
+  prometheus-data:
+  grafana-data:
+
+# ==============================
+# Docker Networks
+# ==============================
+networks:
+  frontend-net:
+    driver: bridge
+
+  backend-net:
+    driver: bridge
+
+  monitoring-net:
+    driver: bridge
